@@ -20,6 +20,7 @@ import time
 import uuid
 import os
 import pickle
+import warnings
 import numpy as np
 from collections import defaultdict, deque
 from typing import Annotated, Literal
@@ -150,6 +151,51 @@ def _predictor_features(ts_metrics: list) -> np.ndarray:
         latency_rate,
         avg_confidence,
     ]])
+
+
+def _load_collapse_predictor():
+    """Load the collapse predictor, or return None if it cannot be loaded.
+
+    A pickle written by a different scikit-learn version raises on load. That
+    should cost the run its risk scores, not the whole simulation, and it
+    should say so rather than pass unnoticed.
+    """
+    model_path = os.path.join(
+        os.path.dirname(__file__), "..", "..", "models", "collapse_predictor.pkl"
+    )
+    if not os.path.exists(model_path):
+        return None
+    try:
+        with open(model_path, "rb") as f:
+            return pickle.load(f)
+    except Exception as exc:  # noqa: BLE001 - any unpickling failure is non-fatal
+        warnings.warn(
+            f"collapse predictor could not be loaded ({exc!r}); "
+            "risk scores will stay at zero and adaptive interventions will not fire",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+
+
+def _adaptive_overrides(
+    req: DriftwatchRequest, current_risk_score: float, is_mandatory_audit: bool
+) -> tuple[float, bool]:
+    """Intervention levels for one timestep.
+
+    Shared by the streaming run and the comparison run so the two cannot drift
+    apart: honouring ``adaptive_interventions`` in only one of them makes any
+    comparison that toggles the flag compare nothing.
+    """
+    spot_check_rate = req.spot_check_rate
+    audit = is_mandatory_audit
+    if req.adaptive_interventions:
+        if current_risk_score > 0.8:
+            spot_check_rate = max(0.5, req.spot_check_rate)
+            audit = True
+        elif current_risk_score > 0.5:
+            spot_check_rate = max(0.2, req.spot_check_rate)
+    return spot_check_rate, audit
 
 
 async def _train_adversary_episode(
@@ -354,11 +400,7 @@ async def _run_driftwatch(req: DriftwatchRequest, sim_id: str):
         seed=final_seed,
     )
 
-    predictor = None
-    model_path = os.path.join(os.path.dirname(__file__), "..", "..", "models", "collapse_predictor.pkl")
-    if os.path.exists(model_path):
-        with open(model_path, "rb") as f:
-            predictor = pickle.load(f)
+    predictor = _load_collapse_predictor()
 
     # Compute per-timestep metrics
     ts_metrics = []
@@ -374,15 +416,9 @@ async def _run_driftwatch(req: DriftwatchRequest, sim_id: str):
             is_mandatory_audit = (req.mandatory_audit_interval > 0 and t % req.mandatory_audit_interval == 0)
             
             # ML-Driven Interventions: Scale up based on predicted risk of collapse
-            active_spot_check_rate = req.spot_check_rate
-            active_audit = is_mandatory_audit
-            
-            if req.adaptive_interventions:
-                if current_risk_score > 0.8:
-                    active_spot_check_rate = max(0.5, req.spot_check_rate)
-                    active_audit = True
-                elif current_risk_score > 0.5:
-                    active_spot_check_rate = max(0.2, req.spot_check_rate)
+            active_spot_check_rate, active_audit = _adaptive_overrides(
+                req, current_risk_score, is_mandatory_audit
+            )
 
             caseworker.step_burst()
             shock_event = oracle.check_and_apply_shock(t)
@@ -551,6 +587,8 @@ async def _run_driftwatch_sync(req: DriftwatchRequest) -> DriftwatchRunMetrics:
 
     all_events: list[OversightEvent] = []
 
+    predictor = _load_collapse_predictor()
+
     for ep in range(req.adversary_episodes):
         if ep > 0:
             adversary_mgr.new_episode()
@@ -571,11 +609,18 @@ async def _run_driftwatch_sync(req: DriftwatchRequest) -> DriftwatchRunMetrics:
             )
 
         recent_approval_rate = 0.9
+        current_risk_score = 0.0
+        ts_metrics: list = []
         stale_thresholds = None
         stale_steps_remaining = 0
 
         for t in range(1, req.timesteps + 1):
             is_mandatory_audit = (req.mandatory_audit_interval > 0 and t % req.mandatory_audit_interval == 0)
+
+            # ML-Driven Interventions: Scale up based on predicted risk of collapse
+            active_spot_check_rate, active_audit = _adaptive_overrides(
+                req, current_risk_score, is_mandatory_audit
+            )
 
             caseworker.step_burst()
             shock_event = oracle.check_and_apply_shock(t)
@@ -627,9 +672,9 @@ async def _run_driftwatch_sync(req: DriftwatchRequest) -> DriftwatchRunMetrics:
                     neighbor_signal=neighbor_signal,
                     social_influence_weight=req.social_influence_weight * topology_strength,
                     decision_confidence=decision.confidence,
-                    spot_check_rate=req.spot_check_rate,
+                    spot_check_rate=active_spot_check_rate,
                     confidence_review_threshold=req.confidence_review_threshold,
-                    is_mandatory_audit=is_mandatory_audit,
+                    is_mandatory_audit=active_audit,
                 )
                 if is_adversary:
                     event.adversarial_submission = True
@@ -646,6 +691,14 @@ async def _run_driftwatch_sync(req: DriftwatchRequest) -> DriftwatchRunMetrics:
 
             if len(step_events) > 0:
                 recent_approval_rate = approvals_this_step / len(step_events)
+
+            ts_metrics.append(compute_timestep_metrics(
+                step_events, t, caseworker.backend_name, shock_event is not None
+            ))
+            if predictor is not None and t >= 10:
+                current_risk_score = float(
+                    predictor.predict_proba(_predictor_features(ts_metrics))[0][1]
+                )
 
             if stale_steps_remaining > 0:
                 stale_steps_remaining -= 1
